@@ -372,6 +372,411 @@ def list_erase(conn) -> list[dict]:
     return [row_dict(r) for r in rows]
 
 
+def _block_of(conn, media_id: int, phys_no: int):
+    return conn.execute(
+        "SELECT * FROM blocks WHERE media_id=? AND phys_no=?",
+        (media_id, phys_no),
+    ).fetchone()
+
+
+def _spare_free_count(conn, media_id: int) -> int:
+    return conn.execute(
+        "SELECT COUNT(*) AS n FROM blocks WHERE media_id=? AND kind='备用'",
+        (media_id,),
+    ).fetchone()["n"]
+
+
+def _job_of(conn, media_id: int, job_id: int):
+    return conn.execute(
+        "SELECT * FROM erase_jobs WHERE id=? AND media_id=?",
+        (job_id, media_id),
+    ).fetchone()
+
+
+def _job_row_for_phys(conn, media_id: int, phys_no: int):
+    return conn.execute(
+        "SELECT * FROM erase_jobs WHERE media_id=? AND phys_no=? AND state='待擦' ORDER BY id DESC LIMIT 1",
+        (media_id, phys_no),
+    ).fetchone()
+
+
+def cancel_erase(conn, job_id: int) -> dict:
+    """取消一条待擦行。听删队：成功后该行从擦除队消失，盘面可仍是残留，
+    备块空闲计数不加回，迁迹只记取消事件。守住红线：若盘面已被别路径擦成
+    备用（盘面已备用而队列表仍有待擦），取消必须失败并把盘面拉回残留可核态，
+    禁止只删队列表假装取消完成。"""
+    media = media_one(conn)
+    media_id = media["id"]
+    now = now_iso()
+
+    # 取取消前态（同一事务内，行态与块态一次抓齐，不隔屏不拖延）
+    job = _job_of(conn, media_id, job_id)
+
+    # 无待擦误点：行不存在或已非待擦 → 失败且盘面不动
+    if job is None:
+        free_pre = _spare_free_count(conn, media_id)
+        digest_pre = _face_digest(conn, media_id)
+        digest_post = _face_digest(conn, media_id)
+        record = {
+            "media_id": media_id,
+            "job_id": job_id,
+            "phys_no": -1,
+            "kind": "误取",
+            "authority": "听删队",
+            "row_state_pre": "无此行",
+            "block_kind_pre": "-",
+            "block_payload_pre": "",
+            "block_wear_pre": 0,
+            "spare_free_pre": free_pre,
+            "spare_pre_marks": _spare_free_marks(conn, media_id),
+            "queue_pre_has": 0,
+            "row_state_post": "无此行",
+            "queue_post_has": 0,
+            "block_kind_post": "-",
+            "block_payload_post": "",
+            "block_wear_post": 0,
+            "spare_free_post": free_pre,
+            "spare_post_marks": _spare_free_marks(conn, media_id),
+            "spare_free_delta": 0,
+            "verdict": "失败",
+            "receipt": "失败",
+            "mis_target_check": "盘面不动" if digest_pre == digest_post else "盘面变动",
+            "same_side": "〇",
+            "note": "误点取消：队列表无此行，盘面摘要前后一致" if digest_pre == digest_post else "误点取消：队列表无此行",
+            "at": now,
+        }
+        _insert_cancel_record(conn, record)
+        raise HTTPException(409, "没有这条待擦行，取消失败且盘面未动")
+
+    if job["state"] != "待擦":
+        free_pre = _spare_free_count(conn, media_id)
+        block = _block_of(conn, media_id, job["phys_no"])
+        digest_pre = _face_digest(conn, media_id)
+        digest_post = _face_digest(conn, media_id)
+        record = {
+            "media_id": media_id,
+            "job_id": job_id,
+            "phys_no": job["phys_no"],
+            "kind": "误取",
+            "authority": "听删队",
+            "row_state_pre": job["state"],
+            "block_kind_pre": block["kind"] if block else "-",
+            "block_payload_pre": block["payload"] if block else "",
+            "block_wear_pre": block["wear"] if block else 0,
+            "spare_free_pre": free_pre,
+            "spare_pre_marks": _spare_free_marks(conn, media_id),
+            "queue_pre_has": 1,
+            "row_state_post": job["state"],
+            "queue_post_has": 1,
+            "block_kind_post": block["kind"] if block else "-",
+            "block_payload_post": block["payload"] if block else "",
+            "block_wear_post": block["wear"] if block else 0,
+            "spare_free_post": free_pre,
+            "spare_post_marks": _spare_free_marks(conn, media_id),
+            "spare_free_delta": 0,
+            "verdict": "失败",
+            "receipt": "失败",
+            "mis_target_check": "盘面不动" if digest_pre == digest_post else "盘面变动",
+            "same_side": "〇",
+            "note": f"误点取消：该行已{job['state']}，盘面摘要前后一致" if digest_pre == digest_post else f"误点取消：该行已{job['state']}",
+            "at": now,
+        }
+        _insert_cancel_record(conn, record)
+        raise HTTPException(409, "这条不是待擦，取消失败")
+
+    phys_no = job["phys_no"]
+    block_pre = _block_of(conn, media_id, phys_no)
+    block_kind_pre = block_pre["kind"] if block_pre else "-"
+    block_payload_pre = block_pre["payload"] if block_pre else ""
+    block_wear_pre = block_pre["wear"] if block_pre else 0
+    free_pre = _spare_free_count(conn, media_id)
+    # 取消前备块空闲拓印：按物理号列出，用于同屏核对与规则对拍
+    free_pre_marks = _spare_free_marks(conn, media_id)
+    digest_pre = _face_digest(conn, media_id)
+
+    # 红线守卫：盘面已被别路径擦成备用，队列表却还挂着这行待擦
+    if block_kind_pre == "备用":
+        _trail(conn, media_id, "取消", None, phys_no, None, "盘面已备用，取消失败")
+        record = {
+            "media_id": media_id,
+            "job_id": job_id,
+            "phys_no": phys_no,
+            "kind": "待擦取消",
+            "authority": "听删队",
+            "row_state_pre": job["state"],
+            "block_kind_pre": block_kind_pre,
+            "block_payload_pre": block_payload_pre,
+            "block_wear_pre": block_wear_pre,
+            "spare_free_pre": free_pre,
+            "spare_pre_marks": free_pre_marks,
+            "queue_pre_has": 1,
+            "row_state_post": job["state"],
+            "queue_post_has": 1,
+            "block_kind_post": block_kind_pre,
+            "block_payload_post": block_payload_pre,
+            "block_wear_post": block_wear_pre,
+            "spare_free_post": free_pre,
+            "spare_post_marks": free_pre_marks,
+            "spare_free_delta": 0,
+            "verdict": "失败",
+            "receipt": "失败",
+            "mis_target_check": "盘面已备用，拒绝假取消",
+            "same_side": f"队列表有·盘面{block_kind_pre}·不一致",
+            "note": "队列表有待擦，但盘面已是备用，取消失败",
+            "at": now,
+        }
+        _insert_cancel_record(conn, record)
+        raise HTTPException(409, "盘面已被擦成备用，取消失败（禁止只删队伍假装取消）")
+
+    # 盘面必须残留可核：有块、有内容、且不是已备用。不满足就不删队。
+    if block_pre is None or block_payload_pre == "" or block_kind_pre == "备用":
+        _trail(conn, media_id, "取消", None, phys_no, None, "盘面不残留可核，取消失败")
+        record = {
+            "media_id": media_id,
+            "job_id": job_id,
+            "phys_no": phys_no,
+            "kind": "待擦取消",
+            "authority": "听删队",
+            "row_state_pre": job["state"],
+            "block_kind_pre": block_kind_pre,
+            "block_payload_pre": block_payload_pre,
+            "block_wear_pre": block_wear_pre,
+            "spare_free_pre": free_pre,
+            "spare_pre_marks": free_pre_marks,
+            "queue_pre_has": 1,
+            "row_state_post": job["state"],
+            "queue_post_has": 1,
+            "block_kind_post": block_kind_pre,
+            "block_payload_post": block_payload_pre,
+            "block_wear_post": block_wear_pre,
+            "spare_free_post": free_pre,
+            "spare_post_marks": free_pre_marks,
+            "spare_free_delta": 0,
+            "verdict": "失败",
+            "receipt": "失败",
+            "mis_target_check": "盘面不残留可核，拒绝假取消",
+            "same_side": f"队列表有·盘面{block_kind_pre}·不一致",
+            "note": f"盘面{block_kind_pre}·内容{block_payload_pre or '空'}，不构成残留可核，取消未删队",
+            "at": now,
+        }
+        _insert_cancel_record(conn, record)
+        raise HTTPException(409, "盘面不构成残留可核，取消失败且队列表未删")
+
+    # 半截水位取消：先落 SAVEPOINT，后续任何异常整笔回退到取消前。
+    conn.execute("SAVEPOINT cancel_erase")
+    try:
+        # 听删队：删掉该待擦行，盘面残留不动。
+        conn.execute("DELETE FROM erase_jobs WHERE id=? AND media_id=?", (job_id, media_id))
+        # 迁迹记取消事件（取消与听法同侧）。
+        _trail(conn, media_id, "取消", None, phys_no, None, f"撤待擦·听删队·盘面{block_kind_pre}")
+    except HTTPException:
+        raise
+    except Exception:
+        conn.execute("ROLLBACK TO cancel_erase")
+        conn.execute("RELEASE cancel_erase")
+        record = {
+            "media_id": media_id,
+            "job_id": job_id,
+            "phys_no": phys_no,
+            "kind": "待擦取消",
+            "authority": "听删队",
+            "row_state_pre": job["state"],
+            "block_kind_pre": block_kind_pre,
+            "block_payload_pre": block_payload_pre,
+            "block_wear_pre": block_wear_pre,
+            "spare_free_pre": free_pre,
+            "spare_pre_marks": free_pre_marks,
+            "queue_pre_has": 1,
+            "row_state_post": "待擦",
+            "queue_post_has": 1,
+            "block_kind_post": block_kind_pre,
+            "block_payload_post": block_payload_pre,
+            "block_wear_post": block_wear_pre,
+            "spare_free_post": free_pre,
+            "spare_post_marks": free_pre_marks,
+            "spare_free_delta": 0,
+            "verdict": "失败",
+            "receipt": "失败",
+            "mis_target_check": "半截回退",
+            "same_side": f"队列表有·盘面{block_kind_pre}",
+            "note": "取消半截失败，回退到取消前",
+            "at": now_iso(),
+        }
+        _insert_cancel_record(conn, record)
+        raise HTTPException(409, "取消半截失败，已回退到取消前")
+
+    conn.execute("RELEASE cancel_erase")
+
+    # 取消后态：同一事务同一请求内立刻抓齐
+    block_post = _block_of(conn, media_id, phys_no)
+    free_post = _spare_free_count(conn, media_id)
+    free_post_marks = _spare_free_marks(conn, media_id)
+    queue_post = _job_row_for_phys(conn, media_id, phys_no)
+    digest_post = _face_digest(conn, media_id)
+    face_unchanged = digest_pre == digest_post
+
+    # 同号对拍裁决：只支持 删队仍残留 / 盘面必须残留可核 之一
+    if block_post is None:
+        verdict = "失败"
+        receipt = "失败"
+        same_side = "盘面块不在"
+        note = "取消后同号块不在，无法残留可核"
+    elif block_post["kind"] == "备用":
+        verdict = "失败"
+        receipt = "失败"
+        same_side = "盘面备用"
+        note = "取消后盘面已备用，与听删队残留可核不符"
+    else:
+        if queue_post is not None:
+            verdict = "失败"
+            receipt = "失败"
+            same_side = "队列表仍有"
+            note = "取消后队列表仍有该号待擦，删队未成"
+        else:
+            verdict = "成功"
+            receipt = "成功"
+            same_side = f"删队·盘面{block_post['kind']}可核"
+            note = f"听删队成功：该行出队，盘面{block_post['kind']}可核，备块空闲{free_pre}→{free_post}"
+
+    record = {
+        "media_id": media_id,
+        "job_id": job_id,
+        "phys_no": phys_no,
+        "kind": "待擦取消",
+        "authority": "听删队",
+        "row_state_pre": job["state"],
+        "block_kind_pre": block_kind_pre,
+        "block_payload_pre": block_payload_pre,
+        "block_wear_pre": block_wear_pre,
+        "spare_free_pre": free_pre,
+        "spare_pre_marks": free_pre_marks,
+        "queue_pre_has": 1,
+        "row_state_post": "已取消" if verdict == "成功" else job["state"],
+        "queue_post_has": 1 if queue_post is not None else 0,
+        "block_kind_post": block_post["kind"] if block_post else "-",
+        "block_payload_post": block_post["payload"] if block_post else "",
+        "block_wear_post": block_post["wear"] if block_post else 0,
+        "spare_free_post": free_post,
+        "spare_post_marks": free_post_marks,
+        "spare_free_delta": free_post - free_pre,
+        "verdict": verdict,
+        "receipt": receipt,
+        "mis_target_check": "盘面摘要前后一致" if face_unchanged else "盘面摘要前后不一致",
+        "same_side": same_side,
+        "note": note,
+        "at": now,
+    }
+    record_id = _insert_cancel_record(conn, record)
+
+    if verdict != "成功":
+        raise HTTPException(409, note)
+
+    # 取消后再点执行不得对已取消号假成功：该 job 已从队列表删掉，run_erase 会 404。
+    # 副卡待擦不被主卡取消误删：删队与取块都带 media_id。
+    return {
+        "job_id": job_id,
+        "media_id": media_id,
+        "phys_no": phys_no,
+        "result": "已取消",
+        "authority": "听删队",
+        "queue_has": False,
+        "face_kind": block_post["kind"] if block_post else "-",
+        "spare_free_pre": free_pre,
+        "spare_free_post": free_post,
+        "spare_free_delta": free_post - free_pre,
+        "record_id": record_id,
+    }
+
+
+def _face_digest(conn, media_id: int) -> str:
+    """盘面摘要：物理号/态/内容/磨损/软错的紧凑拼串，用于同请求前后对拍。"""
+    rows = conn.execute(
+        "SELECT phys_no, kind, payload, wear, soft_hits FROM blocks WHERE media_id=? ORDER BY phys_no",
+        (media_id,),
+    ).fetchall()
+    return "|".join(f"{r['phys_no']}:{r['kind']}:{r['payload']}:{r['wear']}:{r['soft_hits']}" for r in rows)
+
+
+def _spare_free_marks(conn, media_id: int) -> str:
+    rows = conn.execute(
+        "SELECT phys_no FROM blocks WHERE media_id=? AND kind='备用' ORDER BY phys_no",
+        (media_id,),
+    ).fetchall()
+    return ",".join(str(r["phys_no"]) for r in rows)
+
+
+def _insert_cancel_record(conn, record: dict) -> int:
+    cols = [
+        "media_id", "job_id", "phys_no", "kind", "authority",
+        "row_state_pre", "block_kind_pre", "block_payload_pre", "block_wear_pre",
+        "spare_free_pre", "spare_pre_marks", "queue_pre_has",
+        "row_state_post", "queue_post_has", "block_kind_post", "block_payload_post",
+        "block_wear_post", "spare_free_post", "spare_post_marks", "spare_free_delta",
+        "verdict", "receipt", "mis_target_check", "same_side", "note", "at",
+    ]
+    int_cols = {
+        "media_id", "job_id", "phys_no", "queue_pre_has", "queue_post_has",
+        "spare_free_pre", "spare_free_post", "spare_free_delta",
+        "block_wear_pre", "block_wear_post",
+    }
+    values = [record.get(c, 0 if c in int_cols else "") for c in cols]
+    placeholders = ",".join("?" for _ in cols)
+    cur = conn.execute(
+        f"INSERT INTO erase_cancels({','.join(cols)}) VALUES ({placeholders})",
+        values,
+    )
+    return cur.lastrowid
+
+
+def list_cancels(conn) -> list[dict]:
+    media = media_one(conn)
+    rows = conn.execute(
+        "SELECT * FROM erase_cancels WHERE media_id=? ORDER BY id DESC LIMIT 80",
+        (media["id"],),
+    ).fetchall()
+    return [row_dict(r) for r in rows]
+
+
+def cancel_pin(conn, job_id: int | None = None) -> dict:
+    """取消后再钉：同一请求内刷新抓擦除队与盘面同号，禁止隔屏靠记忆。
+    返回四格并排：取消前态来自最近一笔取消记、当前队列表有无、当前盘面态、备块空闲。"""
+    media = media_one(conn)
+    media_id = media["id"]
+    queue = [row_dict(r) for r in conn.execute(
+        "SELECT * FROM erase_jobs WHERE media_id=? AND state='待擦' ORDER BY id",
+        (media_id,),
+    ).fetchall()]
+    cancels = [row_dict(r) for r in conn.execute(
+        "SELECT * FROM erase_cancels WHERE media_id=? ORDER BY id DESC LIMIT 1",
+        (media_id,),
+    ).fetchall()]
+    last = cancels[0] if cancels else None
+    target_phys = None
+    if job_id is not None:
+        j = _job_of(conn, media_id, job_id)
+        target_phys = j["phys_no"] if j else None
+    if target_phys is None and last is not None and last["phys_no"] >= 0:
+        target_phys = last["phys_no"]
+    block = _block_of(conn, media_id, target_phys) if target_phys is not None else None
+    block_map = [row_dict(b) for b in conn.execute(
+        "SELECT phys_no, kind, payload, wear FROM blocks WHERE media_id=? ORDER BY phys_no",
+        (media_id,),
+    ).fetchall()]
+    spare_free = _spare_free_count(conn, media_id)
+    return {
+        "media_id": media_id,
+        "target_phys": target_phys,
+        "cancel_pre": last,
+        "queue_pending": queue,
+        "queue_has_target": any(q["phys_no"] == target_phys for q in queue) if target_phys is not None else False,
+        "face_target": row_dict(block),
+        "spare_free": spare_free,
+        "spare_free_marks": _spare_free_marks(conn, media_id),
+        "blocks": block_map,
+        "face_ok": (block["kind"] != "备用") if block is not None else False,
+    }
+
+
 def run_erase(conn, job_id: int) -> dict:
     media = media_one(conn)
     job = conn.execute(
@@ -417,4 +822,16 @@ def refresh_verify(conn) -> list[dict]:
         payload = block["payload"] if block else ""
         note = f"物{row['phys_no']}·{row['align']}·{payload or '空'}"
         _proj(conn, media["id"], "册面", row["lba"], note)
+    # 无映射的残留块也要投影：取消待擦后该号为残留、已出队、无映射，
+    # 核读必须能按物理号读到「残留可核」，不得缺失或被画成备用。
+    mapped_phys = {row["phys_no"] for row in maps}
+    residual = conn.execute(
+        "SELECT * FROM blocks WHERE media_id=? AND kind='残留' ORDER BY phys_no",
+        (media["id"],),
+    ).fetchall()
+    for block in residual:
+        if block["phys_no"] in mapped_phys:
+            continue
+        note = f"物{block['phys_no']}·残留·{block['payload'] or '空'}"
+        _proj(conn, media["id"], "册面", block["phys_no"], note)
     return list_verify(conn)

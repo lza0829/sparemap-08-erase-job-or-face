@@ -81,3 +81,9 @@ button.ghost { background: transparent; color: var(--brass); border: 1px solid v
   padding: 14px 16px; max-width: 520px;
 }
 .tag { margin-left: 8px; padding: 2px 6px; border-radius: 6px; background: #2a3344; }
+.pair-grid { display: grid; grid-template-columns: 1.3fr 1fr; gap: 12px; margin-bottom: 14px; }
+.pair-cell {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px;
+}
+.pair-cell h3 { margin: 2px 0 8px; font-size: 15px; color: var(--brass); }
+.hint { font-family: "IBM Plex Mono", monospace; font-size: 12px; opacity: 0.85; }
